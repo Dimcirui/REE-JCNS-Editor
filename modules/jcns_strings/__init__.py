@@ -10,6 +10,7 @@ import importlib
 
 # module name -> key prefix it owns
 _MODULES = {
+    "bake": "bake",
     "props": "props",
     "ui": "ui",
     "editors": "editors",

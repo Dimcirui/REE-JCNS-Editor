@@ -19,6 +19,7 @@ What the tree keeps so an untouched import writes back byte for byte:
 import json
 import os
 import uuid
+from contextlib import ExitStack, contextmanager
 
 import bpy
 from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
@@ -407,6 +408,15 @@ def _set_socket_value(sock, value):
 
 def graph_to_tree(G, name):
     tree = bpy.data.node_groups.new(name, TREE_ID)
+    try:
+        _populate_tree(tree, G)
+    except Exception:
+        bpy.data.node_groups.remove(tree)
+        raise
+    return tree
+
+
+def _populate_tree(tree, G):
     header = {k: (v.hex() if isinstance(v, bytes) else v) for k, v in G.items() if k not in ('nodes', 'roots')}
     tree.header_json = json.dumps(header)
     tree.roots_default = G['roots'] == jxg_nodes.default_roots(G['nodes'])
@@ -448,7 +458,6 @@ def graph_to_tree(G, name):
                 tree.links.new(src, dst)
     tree.next_index = len(made)
     layout_tree(tree)
-    return tree
 
 
 def _real_source(link):
@@ -591,25 +600,38 @@ def collection_of_tree(tree):
     return None, None
 
 
-def _new_collection(context, name, armature_obj):
+@contextmanager
+def creating_graph(context, graph, name, armature_obj=None, filepath=''):
+    """Roll back only the new data blocks if construction or the caller's export fails."""
     from .jcns_importer import _group_collection
-    coll = bpy.data.collections.new(name)
-    coll.color_tag = 'COLOR_04'   # green, as JCNS collections
-    coll["~TYPE"] = COLLECTION_TYPE
-    (_group_collection(armature_obj) or context.scene.collection).children.link(coll)
-    return coll
+    with ExitStack() as rollback:
+        tree = graph_to_tree(graph, name)
+        rollback.callback(bpy.data.node_groups.remove, tree)
+        if filepath:
+            tree.source_filepath = filepath
+            tree.asset_path = game_asset_path(filepath)
+        if armature_obj is not None:
+            tree.armature = armature_obj
 
-
-def _attach(context, tree, coll_name, armature_obj, asset_path=''):
-    coll = _new_collection(context, coll_name, armature_obj)
-    if asset_path:
-        coll["~ASSETPATH"] = asset_path
-    head = bpy.data.objects.new(header_name(coll), None)
-    head.empty_display_type = 'PLAIN_AXES'
-    head.empty_display_size = 0.1
-    head.jcns_jxg_tree = tree
-    coll.objects.link(head)
-    return head
+        coll = bpy.data.collections.new(tree.name)
+        rollback.callback(bpy.data.collections.remove, coll)
+        coll.color_tag = 'COLOR_04'
+        coll["~TYPE"] = COLLECTION_TYPE
+        if tree.asset_path:
+            coll["~ASSETPATH"] = tree.asset_path
+        parent = _group_collection(armature_obj)
+        root = context.scene.collection
+        if parent is None or parent.library or parent not in root.children_recursive:
+            parent = root
+        parent.children.link(coll)
+        head = bpy.data.objects.new(header_name(coll), None)
+        rollback.callback(bpy.data.objects.remove, head, do_unlink=True)
+        head.empty_display_type = 'PLAIN_AXES'
+        head.empty_display_size = 0.1
+        head.jcns_jxg_tree = tree
+        coll.objects.link(head)
+        yield tree
+        rollback.pop_all()
 
 
 def do_import(filepath, context, armature_obj=None):
@@ -617,24 +639,13 @@ def do_import(filepath, context, armature_obj=None):
     with open(filepath, 'rb') as f:
         G = jxg_format.read(f.read())
     name = strip_version(os.path.basename(filepath))
-    tree = graph_to_tree(G, name)
-    tree.source_filepath = filepath
-    tree.asset_path = game_asset_path(filepath)
-    if armature_obj is not None:
-        tree.armature = armature_obj
-    _attach(context, tree, name, armature_obj, tree.asset_path)
-    return tree
+    with creating_graph(context, G, name, armature_obj, filepath) as tree:
+        return tree
 
 
 def do_new(context, armature_obj=None):
-    tree = bpy.data.node_groups.new("new.jntexprgraph", TREE_ID)
-    header = jxg_nodes.new_graph()
-    tree.header_json = json.dumps({k: (v.hex() if isinstance(v, bytes) else v) for k, v in header.items()
-                                   if k not in ('nodes', 'roots')})
-    if armature_obj is not None:
-        tree.armature = armature_obj
-    _attach(context, tree, tree.name, armature_obj)
-    return tree
+    with creating_graph(context, jxg_nodes.new_graph(), "new.jntexprgraph", armature_obj) as tree:
+        return tree
 
 
 class ExportRefused(Exception):

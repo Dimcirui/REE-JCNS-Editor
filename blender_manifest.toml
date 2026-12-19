@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "ree_jcns_editor"
-version = "0.22.0"
+version = "0.23.0"
 name = "REE JCNS Editor"
-tagline = "导入、编辑并导出 RE Engine 的关节约束文件（JCNS）"
+tagline = "Edit RE Engine joint constraints and bake motion to JXG"
 maintainer = "Dimcirui"
 type = "add-on"
 
@@ -19,7 +19,7 @@ blender_version_min = "4.3.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-files = "Read and write .jcns joint constraint files"
+files = "Read and write JCNS and JXG files and temporary armature copies"
 
 [build]
 paths_exclude_pattern = [

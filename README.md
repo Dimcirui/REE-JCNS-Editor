@@ -83,6 +83,43 @@ switch on and off.
 - Node behaviour in the preview follows the game's code for the common nodes;
   docs/jntexprgraph.md lists which ones.
 
+## Animation Bake (Experimental)
+
+In Blender 4.3 or newer, open **RE JCNS > Animation Bake (Experimental)** in the
+3D Viewport sidebar (N). This turns looping bone translations and rotations into
+an editable RE Engine expression graph. Tested with Monster Hunter Wilds assets
+on Blender 5.1.2.
+
+1. Select the armature in Pose Position. Use the original game bone axes, keep
+   root bones still and bone scale at one. You can use a looping Action or
+   animate a constraint target. The armature itself needs no Action for a
+   constrained setup. Leave the constraints and drivers in place.
+2. Check the displayed range. **Use Full Animation Range** includes animation on
+   the rig, its constraint targets, parents and driver inputs. Turn it off to
+   use the scene range. Include the closing pose. For example, a Follow Path
+   controller keyed from frame 1 through 529 at 24 FPS gives a 22-second loop,
+   even when the scene plays frames 1 through 528.
+3. Choose **Output** and click **Bake to JXG**. Background Blender samples the
+   evaluated bones relative to their parents four times per frame on a copy
+   that includes unsaved edits. Keep the same scene, rig and animation sources
+   selected until the graph is ready.
+
+| Output | Result |
+|---|---|
+| **Create in Blender** (default) | Creates a new JXG collection and node tree bound to the armature. Click the tree name in the panel to open it. Save the `.blend` to keep it. |
+| **Export to File** | Writes a `.jntexprgraph.6` file without adding a tree. |
+| **Create and Export** | Creates the tree and writes the same graph to the chosen file. |
+
+The original curves, constraints, drivers and Actions remain editable. The
+new tree starts with preview off. Baking again preserves earlier trees and
+their edits. To test a graph independently, use a separate rig without the
+original animation or constraints. Export later edits with the regular JXG
+export. Drivers that require custom Python code or another add-on in the
+background process are unsupported.
+
+The prefab must reference the exported graph for the intended skeleton.
+The existing driver-pose bake for JCNS constraints is still available.
+
 ## Installation
 
 - Blender 4.3 or newer: `Edit > Preferences > Get Extensions > ⌄ > Install from Disk...`

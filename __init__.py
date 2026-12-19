@@ -17,7 +17,7 @@ from .modules_shim import T
 bl_info = {
     "name": "REE JCNS Editor",
     "author": "Dimcirui",
-    "version": (0, 22, 0),
+    "version": (0, 23, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > RE JCNS | File > Import/Export",
     "description": (
@@ -1442,6 +1442,7 @@ from . import jcns_merge_ops
 from . import jcns_sdk_ops
 from . import jxg_editor
 from . import jxg_preview
+from . import jcns_animation_bake
 from . import wd_api  # noqa: F401  (found by other add-ons in sys.modules)
 
 def _poll_jcns_collection(self, collection):
@@ -1498,9 +1499,11 @@ def register():
     jcns_cone_draw.register()
     jxg_editor.register()
     jxg_preview.register()
+    jcns_animation_bake.register()
 
 
 def unregister():
+    jcns_animation_bake.unregister()
     jxg_preview.unregister()
     jxg_editor.unregister()
     jcns_cone_draw.unregister()

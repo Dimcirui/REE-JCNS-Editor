@@ -52,6 +52,8 @@ MANIFEST = "blender_manifest.toml"
 INCLUDE_FILES = [
     "__init__.py",
     "jcns_bone_axes.py",
+    "jcns_animation_bake.py",
+    "jcns_animation_worker.py",
     "jcns_capture.py",
     "jcns_cm.py",
     "jcns_cone_draw.py",
