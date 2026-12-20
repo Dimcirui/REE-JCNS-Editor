@@ -12,7 +12,14 @@ from jxg_bake.graph import compile_graph
 from jxg_bake.inputs import constraints_of, motion_inputs
 from jxg_bake.motion import classify
 
-STEP = 4  # subframe samples per frame
+
+def sampling_step(intervals, bones):
+    # The raw pose array stores seven doubles per joint per sample. Limit growth
+    # on long clips, keeping at least the original four samples per frame.
+    step = 32
+    while step > 4 and intervals * bones * step > 4_000_000:
+        step //= 2
+    return step
 
 
 def pose(pb):
@@ -22,11 +29,11 @@ def pose(pb):
     return (*matrix.translation, *matrix.to_quaternion())
 
 
-def sample(scene, arm, names, start, intervals):
-    tracks = np.empty((intervals * STEP + 1, len(names), 7))
+def sample(scene, arm, names, start, intervals, step):
+    tracks = np.empty((intervals * step + 1, len(names), 7))
     roots = {b.name: np.asarray(b.matrix_local) for b in arm.data.bones if not b.parent}
     for i in range(len(tracks)):
-        scene.frame_set(start + i // STEP, subframe=(i % STEP) / STEP)
+        scene.frame_set(start + i // step, subframe=(i % step) / step)
         bones = arm.evaluated_get(bpy.context.evaluated_depsgraph_get()).pose.bones
         if bpy.app.autoexec_fail:
             raise ValueError(T('bake.driver_failed'))
@@ -117,19 +124,20 @@ def bake(folder, rig_name, start, end, fps, skip, scene_name='', layer_name=''):
             for b in arm.data.bones if b.parent and b.name != skip}
     if not rest:
         raise ValueError(T('bake.no_motion'))
-    tracks = sample(scene, arm, rest, start, end - start)
-    loop = classify(tracks, STEP)
+    step = sampling_step(end - start, len(rest))
+    tracks = sample(scene, arm, rest, start, end - start, step)
+    loop = classify(tracks, step)
     if not loop:
         raise ValueError(T('bake.open_clip'))
     mode, period, kept = loop
-    cycle = tracks[:kept * STEP + 1]
+    cycle = tracks[:kept * step + 1]
     if mode == 'pingpong':
         cycle = cycle[::-1]
     channels = channels_of(cycle, rest)
     if not channels:
         raise ValueError(T('bake.no_motion'))
-    # Preserve the legacy TrackPhase clock range for existing rigs.
-    return compile_graph(channels, mode, period / fps, STEP, 44. if skip else 1.)
+    # The curve domain is independent of the number of joints and skipped helpers.
+    return compile_graph(channels, mode, period / fps, step, 1.)
 
 
 if __name__ == '__main__':

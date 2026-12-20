@@ -1,6 +1,5 @@
 import struct
 import os
-import sys
 
 from jcns_i18n import T
 from jcns_schema import (
@@ -66,11 +65,7 @@ class JCNSWriter:
         p = self.parser
         orig = p.original_bytes
 
-        # ── locate hashing module ──────────────────────────────────────
-        hash_dir = os.path.join(os.path.dirname(__file__), 'hashing')
-        if hash_dir not in sys.path:
-            sys.path.insert(0, hash_dir)
-        from mmh3.pymmh3 import hashUTF16  # noqa: F401 (runtime import)
+        from hashing.mmh3.pymmh3 import hashUTF16
 
         version = struct.unpack_from('<I', orig, 0)[0]
 

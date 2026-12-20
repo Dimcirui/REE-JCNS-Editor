@@ -3,8 +3,10 @@ jxg_eval.py
 -----------
 Evaluate a JointExprGraph (a jxg_format graph dict) against a skeleton at a time.
 
-The graph runs its root nodes in list order; each pulls the nodes it reads, once
-per evaluation.  A Set node writes its joint's local transform into the skeleton
+Ordinary graphs run their roots in list order and pull each node once per evaluation.
+Execution-flow graphs also support ordered FloatValue storage and explicit clock roots.
+Control exits and engine components are outside this preview. A Set node writes
+its joint's local transform into the skeleton
 at once, so a later read of that joint, or of a child in global space, sees it.
 
 Joint values are game space: positions in metres (a node's CoordUnit picks metres
@@ -20,8 +22,7 @@ docs/jntexprgraph.md lists them).  What stays modelled here:
   * a link into a bool slot: the engine tests != 0 exactly; the preview allows 1e-4 (see BOOL_EPS).
 
 Nodes outside the list below output zeros and `Result.unsupported` names them: C# nodes;
-MaEulerConstraint and JointDriverFloat (read, not ported: only monster and Ziva graphs use
-them); JointDecomposeRotate; Ziva, material and debug-draw nodes, which write nothing to bones.
+JointDriverFloat, JointDecomposeRotate, Ziva, material and debug-draw nodes.
 """
 
 import math
@@ -66,6 +67,29 @@ def qaxis(axis, angle):
     return (math.cos(angle / 2.0), v[0], v[1], v[2])
 
 
+def _cross(a, b):
+    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+
+
+def _basis(q, axis):
+    """Rotated basis vector and twist coordinates, with the native antipodal fallback."""
+    def rotate(q, v):
+        s = _cross(q[1:], v)
+        return tuple(a+2.*(b*q[0]+c) for a, b, c in zip(v, s, _cross(q[1:], s)))
+
+    axes = ((1., 0., 0.), (0., 1., 0.), (0., 0., 1.))
+    a = min(2, max(0, axis))
+    b, c = (a+1)%3, (a+2)%3
+    d = rotate(q, axes[a])
+    if d[a] < -.9999:
+        swing = (0., *axes[c])
+    else:
+        k = math.sqrt(2.*(1.+d[a]))
+        swing = (k*.5, *(v/k for v in _cross(axes[a], d)))
+    aux = rotate(qconj(swing), rotate(q, axes[b]))
+    return {0: d, 1: d[0], 2: d[1], 3: d[2], 4: aux[b], 5: aux[c]}
+
+
 def qslerp(a, b, t):
     d = sum(x * y for x, y in zip(a, b))
     if d < 0:
@@ -87,6 +111,39 @@ def compose(order, v):
 def decompose(order, q):
     """Euler angles (x, y, z, radians) of `q` in a RotOrder."""
     return tuple(_euler(qnorm(q), order))
+
+
+def _f32(x):
+    return struct.unpack('<f', struct.pack('<f', x))[0]
+
+
+def _joint_offset(angle, mode):
+    # Keep the native multiplication order, notably for +/-180 in mode 3.
+    x = _f32(_f32(_f32(angle)*_f32(1./180.))*_f32(math.pi))
+    if mode == 0:
+        return x
+    if mode in (1, 2) and _f32(math.cos(x)) < _f32(-.9999):
+        return math.pi
+    half = x*.5
+    s = math.sin(half)
+    # This branch also fires at whole turns. Returning an ordinary wrapped
+    # angle there would hide the engine's discontinuity.
+    if mode == 3 and abs(s) <= 1.e-5:
+        s = half
+    return math.atan2(math.cos(half)*s, .5-s*s)
+
+
+def _ma_euler(q, order, mode, operation, groups):
+    """MaEulerConstraint returns degrees. Combine each channel before adding the base angles."""
+    if order not in range(6) or mode not in range(4) or operation not in range(5):
+        raise ValueError('Unsupported MaEulerConstraint mode')
+    combined = [0., 0., 0.]
+    if groups:
+        reduce_axis = (sum, lambda a: sum(a)/len(a), math.prod, min, max)[operation]
+        combined = [reduce_axis(a) for a in zip(*groups)]
+    base = decompose(order, q) if groups else ZERO3
+    xyz = tuple((v+_joint_offset(delta, mode))*57.2957763671875 for v, delta in zip(base, combined))
+    return {0: xyz, 1: xyz[0], 2: xyz[1], 3: xyz[2]}
 
 
 def _matrix(q):
@@ -256,10 +313,16 @@ def _remap3(x, i, o, kind, use_mid):
 
 # ------------------------------------------------------------------ evaluation
 
+_CLOCKS = ('.CyclicalAngleNode', '.SawToothWaveNode', '.TriangleWaveNode', '.SquareWaveNode',
+           '.SinWaveNode', '.CosWaveNode')
+
 class _Eval:
     def __init__(self, G, skel, t, state=None, dt=0.0):
         self.G, self.skel, self.t = G, skel, t
         self.state, self.dt = state, dt
+        self.flow = bool(G.get('flags', 0) & 1)
+        self.memory = state if state is not None else {}
+        self.clock_outputs = {}
         self.cache = {}
         self.res = Result()
 
@@ -274,6 +337,8 @@ class _Eval:
             return math.fmod(self.t, period)
         key = self.G['nodes'][i]['guid']
         prev = self.state.get(key)
+        if self.flow and prev is None:
+            prev = 0.
         value = math.fmod(self.t, period) if prev is None else math.fmod(prev + self.dt, period)
         self.state[key] = value
         return value
@@ -282,6 +347,15 @@ class _Eval:
         nd = self.G['nodes'][i]
         for l in nd['inputs']:
             if l['dst_slot'] == slot:
+                src = self.G['nodes'][l['src']]
+                if self.flow and src['type'].endswith('.FloatValueNode') and src['kind'] == 1:
+                    initial = next((v for s, _, v in src['props'] if s == 0), 0.)
+                    return convert(self.memory.get(src['guid'], initial), vtype)
+                if self.flow and src['type'].endswith(_CLOCKS) and src['kind'] == 1:
+                    # No phase advance from a data link into a previously executed root.
+                    if l['src'] not in self.clock_outputs:
+                        self.res.unsupported.add('ClockReadBeforeRoot')
+                    return convert(self.clock_outputs.get(l['src'], 0.), vtype)
                 outs = self.node(l['src'])
                 return convert(outs.get(l['src_slot'], _DEFAULT.get(l['src_type'], 0.0)), vtype)
         for s, t, v in nd['props']:
@@ -305,6 +379,17 @@ class _Eval:
             self.cache[i] = {}                       # a loop reads zeros instead of recursing forever
             self.cache[i] = self.compute(i)
         return self.cache[i]
+
+    def root(self, i):
+        if self.flow:
+            # Different roots can observe the same scalar on either side of a write.
+            self.cache.clear()
+        out = self.node(i)
+        nd = self.G['nodes'][i]
+        if self.flow and nd['type'].endswith('.FloatValueNode') and nd['kind'] == 1:
+            self.memory[nd['guid']] = out[0]
+        if self.flow and nd['type'].endswith(_CLOCKS):
+            self.clock_outputs[i] = out[0]
 
     # -- joints
 
@@ -397,20 +482,24 @@ class _Eval:
         return {10: tuple(pos), 11: q, 12: (1.0, 1.0, 1.0)}
 
     def cyclic(self, i, wave):
-        """CyclicalAngle (wave None): 2 pi * time / period.  Sin/Cos/SawToothWave (period, A, B):
-        A + (B - A) * (1 + sin|cos(2 pi * time / period)) / 2, or A + (B - A) * time / period."""
-        period = self.inp(i, 1, 'float')
+        """Time is in seconds. Angles are radians. The square wave includes the midpoint."""
+        period = self.inp(i, 1, 'float') if self.has(i, 1) else 1.
         tm = self.timer(i, period)
         if tm is None:
             return 0.0
         frac = min(1.0, max(0.0, tm / period))
         if wave is None:
             return TAU * frac
-        a, b = self.inp(i, 2, 'float'), self.inp(i, 3, 'float')
+        a = self.inp(i, 2, 'float')
+        b = self.inp(i, 3, 'float') if self.has(i, 3) else 1.
         if abs(b - a) <= EPS:
             return b
         if wave == 'saw':
             return a + (b - a) * frac
+        if wave == 'triangle':
+            return a + (b - a) * (1. - abs(2.*frac - 1.))
+        if wave == 'square':
+            return b if frac <= .5 else a
         return a + (b - a) * 0.5 * (1.0 + wave(TAU * frac))
 
     # -- everything else
@@ -422,6 +511,20 @@ class _Eval:
         v3 = lambda s: self.inp(i, s, 'vec3')
         qq = lambda s: self.inp(i, s, 'quat')
         t = self.t
+        if short == 'MaRadialBasisFunctionNode':
+            import jxg_rbf
+            try:
+                table = jxg_rbf.unpack(nd.get('extra', b''))
+                _, inputs, outputs = table.shape
+                if (self.inp(i, 0, 'int'), self.inp(i, 1, 'int')) != (inputs, outputs):
+                    raise ValueError('RBF dimensions disagree')
+                result = jxg_rbf.evaluate(table, [f(100+j) for j in range(inputs)])
+                if all(map(math.isfinite, result)):
+                    return {200+j: v for j, v in enumerate(result)}
+            except (ValueError, ArithmeticError):
+                pass
+            self.res.unsupported.add(short)
+            return {}
         if short == 'JointGetPositionNode':
             return self.get_position(i)
         if short == 'JointGetRotationNode':
@@ -432,9 +535,44 @@ class _Eval:
             return self.set_rotation(i)
         if short == 'JointGetLocalCoordNode':
             return self.local_coord(i)
+        if short == 'MaAxisOrthogonalCoordinateNode':
+            return _basis(qq(0), self.inp(i, 1, 'int'))
+        if short == 'EulerFloat3ToQuatNode':
+            order = self.inp(i, 4, 'int') if self.has(i, 4) else 2
+            if order in range(6):
+                return {0: compose(order, (f(1), f(2), f(3)))}
+        if short in ('QuatNormalizeNode', 'QuatLerpNode'):
+            q = qq(0)
+            if short == 'QuatLerpNode':
+                other = qq(1)
+                k = max(0., min(1., f(2)))
+                sign = -1. if sum(x*y for x, y in zip(q, other)) < 0. else 1.
+                q = tuple(a + k*(sign*b-a) for a, b in zip(q, other))
+            if math.hypot(*q) == 0.:
+                # Avoid sending the engine's NaNs to the Blender armature.
+                self.res.unsupported.add(short)
+                return {0: IDQ}
+            return {0: qnorm(q)}
+        if short == 'MaFloatChoiceNode':
+            index = self.inp(i, 0, 'int')
+            return {0: f(1+index) if 0 <= index < 8 else 0.}
+        if short in ('SelectGroupIdNode', 'SelectIdNode'):
+            count = 2 if short == 'SelectGroupIdNode' else 1
+            data = nd.get('extra', b'')
+            if len(data) == count*4:
+                return dict(enumerate(struct.unpack('<'+'i'*count, data)))
         simple = {
+            'IntValueNode': lambda: self.inp(i, 0, 'int'),
+            # Evaluate both inputs. BoolAnd/Or do not short-circuit their pull links.
+            'BoolAndNode': lambda: self.inp(i, 0, 'bool') & self.inp(i, 1, 'bool'),
+            'BoolOrNode': lambda: self.inp(i, 0, 'bool') | self.inp(i, 1, 'bool'),
+            'BoolNotNode': lambda: not self.inp(i, 0, 'bool'),
+            'Vec3CrossNode': lambda: _cross(v3(0), v3(1)),
+            'Vec3DotNode': lambda: sum(x*y for x, y in zip(v3(0), v3(1))),
+            'QuatDotNode': lambda: sum(x*y for x, y in zip(qq(0), qq(1))),
             'FloatValueNode': lambda: f(0),
             'FloatAddNode': lambda: f(0) + f(1),
+            'FloatGreaterNode': lambda: f(0) > f(1),
             'FloatSubNode': lambda: f(0) - f(1),
             'FloatMulNode': lambda: f(0) * f(1),
             'FloatDivNode': lambda: f(0) / f(1) if f(1) else 0.0,
@@ -449,6 +587,8 @@ class _Eval:
             'SinWaveNode': lambda: self.cyclic(i, math.sin),
             'CosWaveNode': lambda: self.cyclic(i, math.cos),
             'SawToothWaveNode': lambda: self.cyclic(i, 'saw'),
+            'TriangleWaveNode': lambda: self.cyclic(i, 'triangle'),
+            'SquareWaveNode': lambda: self.cyclic(i, 'square'),
             'Vec3ValueNode': lambda: v3(0),
             'Vec3AddNode': lambda: tuple(a + b for a, b in zip(v3(0), v3(1))),
             'Vec3SubNode': lambda: tuple(a - b for a, b in zip(v3(0), v3(1))),
@@ -489,6 +629,21 @@ class _Eval:
             return {0: f(0) + (f(1) - f(0)) * _ease(kind, x)}
         if short == 'MaFloatRemapNode':
             return {0: _remap3(f(0), v3(1), v3(2), self.inp(i, 3, 'int'), self.inp(i, 4, 'bool'))}
+        if short == 'MaEulerConstraintNode':
+            count = self.inp(i, 7, 'int')
+            order = self.inp(i, 5, 'int') if self.has(i, 5) else 2
+            if 0 <= count <= 32:
+                # Input masks reset each update. Persistent offsets must be linked.
+                slots = {link['dst_slot'] for link in nd['inputs']}
+                if any(s >= 10 for s, _, _ in nd['props']):
+                    self.res.unsupported.add('MaEulerConstraintConstantOffset')
+                groups = [(v3(b) if b in slots else tuple(f(s) if s in slots else 0.
+                                                         for s in (b+1, b+2, b+3)))
+                          for b in range(10, (count+1)*10, 10)]
+                try:
+                    return _ma_euler(qq(4), order, self.inp(i, 6, 'int'), self.inp(i, 8, 'int'), groups)
+                except (ValueError, ArithmeticError):
+                    pass
         if short == 'FloatMathCodeNode':
             return {0: _math_code(nd.get('extra', b''), lambda k: f(10 + k))}
         self.res.unsupported.add(short)
@@ -586,33 +741,40 @@ def _math_code(code, var):
 
 
 def _key_frame_curve(extra, x):
-    """KeyFrameCurveNode: the extra data is u16 key count, u8 wrap before, u8 wrap after, 4 bytes,
-    then 28-byte keys laid out as JCNS ComplexMapping records; the engine evaluates both with the
-    same function, so jcns_complex does here."""
-    if len(extra) < 8:
+    """Use the raw tangents, flags and independent wrap modes of the v6 record."""
+    import jxg_curve
+    try:
+        return jxg_curve.evaluate(jxg_curve.cached(bytes(extra)), x)
+    except ValueError:
         return 0.0
-    import jcns_complex
-    n, pre, post = struct.unpack_from('<HBB', extra, 0)
-    recs = []
-    for k in range(n):
-        o = 8 + 28 * k
-        if o + 28 > len(extra):
-            break
-        fx, tx, fy, ty, fz, tz, _u = struct.unpack_from('<6fI', extra, o)
-        recs.append({'FromX': fx, 'ToX': tx, 'FromY': fy, 'ToY': ty, 'FromZ': fz, 'ToZ': tz})
-    if not recs:
-        return 0.0
-    return jcns_complex.evaluate(jcns_complex.keys_from_records(recs), x, pre, post)
+
+
+def preview_graph(graph):
+    """Bypass control flow in Blender only. Visit all branches once, even for loop exits."""
+    if not graph.get('flags', 0) & 1:
+        return graph
+    roots, seen = [], set()
+    stack = list(reversed(graph['roots']))
+    while stack:
+        index, flags = stack.pop()
+        if index in seen:
+            continue
+        seen.add(index)
+        node = graph['nodes'][index]
+        if '.ExeFlowCtrl' not in node['type']:
+            roots.append((index, flags))
+        stack.extend((e['dst'], 0) for e in reversed(node.get('exits', ())))
+    return dict(graph, roots=roots)
 
 
 def evaluate(G, skel, t, state=None, dt=0.0):
     """Run the graph's roots in order at time `t` (seconds); the skeleton is updated in place.
 
-    `state` (a dict, node guid -> phase) makes the time nodes advance by `dt` seconds from
-    where the last call left them; the caller keeps it between frames.
+    `state` (a dict, node guid -> time or stored float) keeps per-instance values between
+    frames. Give every instance its own dict. Only root order, not flow exits, is modeled.
     """
     ev = _Eval(G, skel, t, state, dt)
     for r, _flags in G['roots']:
         if 0 <= r < len(G['nodes']):
-            ev.node(r)
+            ev.root(r)
     return ev.res

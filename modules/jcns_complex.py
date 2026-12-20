@@ -5,12 +5,15 @@ three-point mapping (whose six anchors are then all zero).
   * each ComplexMappingInfo record is one key: FromX is the input, ToX the output;
   * (FromY, ToY) is the incoming tangent and (FromZ, ToZ) the outgoing one, as a
     (dx, dy) vector; segments are cubic Hermite on the slopes dy/dx;
-  * the per-key UnknownUInt32 does not affect the result;
+  * ordinary keys use flags such as 0 or 8. In the Wilds evaluator the low byte
+    6 holds the left value and 7 the right value inside a segment. The slope-only
+    keys here omit those flags. Use jxg_curve for raw, weighted JXG records.
   * outside the keyed range each end continues by its wrap mode (the source's +22
     before the first key, +23 after the last): 0 holds the end value, 1 extends the
     end tangent, 2 ping-pongs, 3 repeats, 4 repeats with each cycle offset by the
     rise of the curve (the evaluator names them; only 0 occurs in the shipped files);
-  * equal FromX on neighbouring keys make a step.
+  * equal FromX on neighbouring keys make a step. This simplified editor model
+    chooses the right side at equality. The raw engine uses a midpoint search.
 
 The shipped layout writes dx as the neighbouring segment length: FromY the one
 before the key, FromZ the one after, the first key's FromY a placeholder 1 and
@@ -71,10 +74,10 @@ def evaluate(keys, x, pre=WRAP_CLAMP, post=WRAP_CLAMP):
         mode = pre if x < x0 else post
         if mode == WRAP_LINEAR:
             if x < x0:
-                return keys[0][1] + (x - x0) * keys[0][3]
-            return keys[-1][1] + (x - x1) * keys[-1][2]
+                return keys[0][1] + (x - x0) * keys[0][2]
+            return keys[-1][1] + (x - x1) * keys[-1][3]
         if mode in (WRAP_PINGPONG, WRAP_REPEAT, WRAP_OFFSET):
-            cycle = math.floor((x - x0) / span)
+            cycle = math.trunc((x - x0) / span) - int(x < x0)
             u = x - x0 - cycle * span
             if mode == WRAP_PINGPONG and cycle % 2:
                 u = span - u

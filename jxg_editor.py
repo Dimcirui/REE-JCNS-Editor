@@ -19,6 +19,7 @@ What the tree keeps so an untouched import writes back byte for byte:
 import json
 import os
 import uuid
+import struct
 from contextlib import ExitStack, contextmanager
 
 import bpy
@@ -46,8 +47,10 @@ FILE_EXTENSIONS = '.6'
 # ---------------------------------------------------------------------------
 
 _COLORS = {
+    'exec': (1., 1., 1., 1.), 'object': (0.12, 0.65, 0.86, 1.),
     'bool': (0.80, 0.65, 0.84, 1.0), 'int': (0.35, 0.55, 0.36, 1.0), 'float': (0.63, 0.63, 0.63, 1.0),
-    'vec3': (0.39, 0.39, 0.78, 1.0), 'quat': (0.85, 0.55, 0.35, 1.0), 'any': (0.2, 0.2, 0.2, 1.0),
+    'vec3': (0.39, 0.39, 0.78, 1.0), 'vec4': (0.42, 0.25, 0.65, 1.0),
+    'quat': (0.85, 0.55, 0.35, 1.0), 'any': (0.2, 0.2, 0.2, 1.0),
     'joint': (0.20, 0.70, 0.75, 1.0), 'enum': (0.35, 0.55, 0.36, 1.0),
 }
 
@@ -79,6 +82,8 @@ class _JXGSocket:
         # from the catalog at draw time, so trees imported before a name was known show it too
         if getattr(node, 'type_name', ''):
             text = _slot_label(node.type_name, 'out' if self.is_output else 'in', self.slot)
+        if getattr(node, 'type_name', '') == logic.ACCESS:
+            text = logic.title(node, self.slot)
         if self.is_output or self.is_linked or not hasattr(self, 'value'):
             layout.label(text=text)
             return
@@ -130,6 +135,19 @@ class JCNS_JXG_SocketVec3(_JXGSocket, NodeSocket):
         return tuple(self.value)
 
 
+class JCNS_JXG_SocketVec4(_JXGSocket, NodeSocket):
+    bl_idname = 'JCNS_JXG_SocketVec4'
+    bl_label = "Vector 4D"   # ui-copy: internal
+    vtype = 'vec4'
+    value: FloatVectorProperty(size=4)
+
+    def draw_value(self, layout, text):
+        layout.column(align=True).prop(self, "value", text=text)
+
+    def export_value(self):
+        return tuple(self.value)
+
+
 class JCNS_JXG_SocketQuat(_JXGSocket, NodeSocket):
     bl_idname = 'JCNS_JXG_SocketQuat'
     bl_label = "Quaternion"   # ui-copy: internal
@@ -141,6 +159,23 @@ class JCNS_JXG_SocketQuat(_JXGSocket, NodeSocket):
 
     def export_value(self):
         return tuple(self.value)
+
+
+class JCNS_JXG_SocketExec(_JXGSocket, NodeSocket):
+    bl_idname = 'JCNS_JXG_SocketExec'
+    bl_label = 'Exec'
+    vtype = 'exec'
+    slot: IntProperty(min=0, max=255)
+    edge_flags: IntProperty()
+
+    def draw(self, context, layout, node, text):
+        logic.draw_port(self, node, layout)
+
+
+class JCNS_JXG_SocketObject(_JXGSocket, NodeSocket):
+    bl_idname = 'JCNS_JXG_SocketObject'
+    bl_label = 'GameObject'
+    vtype = 'object'
 
 
 class JCNS_JXG_SocketAny(_JXGSocket, NodeSocket):
@@ -207,10 +242,11 @@ class JCNS_JXG_SocketEnum(_JXGSocket, NodeSocket):
         layout.prop(self, "choice", text=text)
 
 
-SOCKET_CLASSES = (JCNS_JXG_SocketFloat, JCNS_JXG_SocketInt, JCNS_JXG_SocketBool, JCNS_JXG_SocketVec3,
-                  JCNS_JXG_SocketQuat, JCNS_JXG_SocketAny, JCNS_JXG_SocketJoint, JCNS_JXG_SocketEnum)
-_SOCKET_FOR = {'float': JCNS_JXG_SocketFloat, 'int': JCNS_JXG_SocketInt, 'bool': JCNS_JXG_SocketBool,
-               'vec3': JCNS_JXG_SocketVec3, 'quat': JCNS_JXG_SocketQuat, 'any': JCNS_JXG_SocketAny}
+SOCKET_CLASSES = (JCNS_JXG_SocketExec, JCNS_JXG_SocketObject, JCNS_JXG_SocketFloat, JCNS_JXG_SocketInt, JCNS_JXG_SocketBool, JCNS_JXG_SocketVec3,
+                  JCNS_JXG_SocketVec4, JCNS_JXG_SocketQuat, JCNS_JXG_SocketAny, JCNS_JXG_SocketJoint, JCNS_JXG_SocketEnum)
+_SOCKET_FOR = {'object': JCNS_JXG_SocketObject, 'float': JCNS_JXG_SocketFloat, 'int': JCNS_JXG_SocketInt, 'bool': JCNS_JXG_SocketBool,
+               'vec3': JCNS_JXG_SocketVec3, 'vec4': JCNS_JXG_SocketVec4,
+               'quat': JCNS_JXG_SocketQuat, 'any': JCNS_JXG_SocketAny}
 
 
 def jxg_hash(name):
@@ -262,11 +298,15 @@ class JCNS_JXG_Tree(NodeTree):
     roots_json: StringProperty(default="[]")
     roots_default: BoolProperty(default=True)
     next_index: IntProperty()
+    logic_csv: StringProperty(subtype='FILE_PATH', description=T('editors.logic.csv'))
+    root_offset: IntProperty(min=0)
+    root_dest: IntProperty(min=0)
     preview_on: BoolProperty(name=T("ui.jxg.preview"), description=T("ui.jxg.preview_tip"),
                              update=lambda self, ctx: _preview().preview_changed(self, ctx))
 
 
 _CATEGORY_COLORS = {
+    'logic': (0.35, 0.18, 0.40), 'object': (0.09, 0.26, 0.37), 'variable': (0.32, 0.23, 0.12),
     'get': (0.20, 0.35, 0.45), 'set': (0.45, 0.22, 0.22), 'time': (0.42, 0.36, 0.18),
     'math': (0.25, 0.25, 0.25), 'vector': (0.27, 0.25, 0.42), 'remap': (0.20, 0.38, 0.28),
     'managed': (0.30, 0.30, 0.30), 'other': (0.25, 0.25, 0.25),
@@ -277,6 +317,12 @@ def category(type_name):
     short = jxg_nodes.short_name(type_name)
     if jxg_nodes.is_managed(type_name):
         return 'managed'
+    if short in ('FindGameObjectNode', 'ExprPropertyAccessNode'):
+        return 'object'
+    if short.startswith(('ExeFlow', 'Bool')) or short in ('FloatSwitchNode', 'FloatGreaterNode'):
+        return 'logic'
+    if short.endswith('ValueNode'):
+        return 'variable'
     if short.startswith(('JointGet', 'MaGetConstraint')):
         return 'get'
     if short.startswith(('JointSet', 'ExprMeshSet', 'ExprZiva', 'DebugDraw')):
@@ -294,6 +340,10 @@ def category(type_name):
 
 def _node_copied(self, node):
     self.guid = str(uuid.uuid4())
+    if self.raw:
+        raw = json.loads(self.raw)
+        raw.pop('exits', None)  # copied nodes only inherit visible links
+        self.raw = json.dumps(raw)
     tree = self.id_data
     self.file_index = tree.next_index
     tree.next_index += 1
@@ -306,14 +356,15 @@ class JCNS_JXG_Node(Node):
 
     type_name: StringProperty(name=T("editors.jxg.node_type"))
     managed: BoolProperty()
-    kind: IntProperty()
+    binding_names: StringProperty()
+    kind: IntProperty(min=0, max=65535)
     guid: StringProperty()
     name_hash: IntProperty()
     extra_hex: StringProperty()
     file_index: IntProperty(default=-1)
     prop_order: StringProperty()          # json [slot, ...]
     link_meta: StringProperty()           # json [[dst_slot, dst_type, src_type], ...]
-    raw: StringProperty()                 # json: outputs, k0/k3/f14/f18, and props for managed nodes
+    raw: StringProperty()                 # json: outputs, execution edges by GUID, raw fields, managed props
 
     @classmethod
     def poll(cls, ntree):
@@ -326,6 +377,11 @@ class JCNS_JXG_Node(Node):
         return jxg_nodes.short_name(self.type_name) if self.type_name else T("editors.jxg.node")
 
     def draw_buttons(self, context, layout):
+        if self.type_name == logic.ACCESS and self.extra_hex:
+            for _, c, p in logic.bindings(self):
+                layout.label(text=logic.names(self, c, p)[0])
+        else:
+            logic.draw_bindings(layout, self)
         if self.managed:
             layout.label(text=T("editors.jxg.managed_short"), icon='LOCKED')
 
@@ -381,11 +437,25 @@ def setup_node(node, type_name, outputs):
     """Fill a fresh node of `type_name` from the catalog (sockets, kind, colour, guid)."""
     node.type_name = type_name
     node.managed = jxg_nodes.is_managed(type_name)
-    entry = jxg_nodes.catalog().get(type_name, {})
-    node.kind = entry.get('kind', 1)
+    node.kind = jxg_nodes.new_node(type_name)['kind']
+    if type_name == logic.FIND:
+        node.extra_hex = jxg_nodes.new_find_game_object('MasterPlayer')['extra'].hex()
+    if type_name.endswith(('SelectIdNode', 'SelectGroupIdNode')):
+        node.extra_hex = '00000000' * len(outputs)
+    if type_name == logic.ACCESS or (logic.flow(node.id_data) and type_name.endswith('FloatMapNode')):
+        node.kind = 5
+    if type_name == 'via.motion.exprgraph.KeyFrameCurveNode':
+        node.extra_hex = jxg_nodes.new_node(type_name)['extra'].hex()
     node.guid = str(uuid.uuid4())
     node.raw = json.dumps({'outputs': [list(o) for o in outputs]})
     build_sockets(node, [(s, t) for s, t, _ in jxg_nodes.input_slots(type_name)], outputs)
+    if type_name == logic.ACCESS:
+        node.inputs.new(JCNS_JXG_SocketObject.bl_idname, 'Target', identifier='in_255').slot = 255
+    if logic.flow(node.id_data):
+        logic.init_ports(node)
+    if type_name == 'via.motion.exprgraph.MaEulerConstraintNode':
+        for slot, value in ((5, 0), (6, 1), (8, 0), (7, 1)):
+            _set_socket_value(node.inputs["in_%d" % slot], value)
     node.use_custom_color = True
     node.color = _CATEGORY_COLORS[category(type_name)]
     node.width = 200 if any(s.bl_idname == JCNS_JXG_SocketJoint.bl_idname for s in node.inputs) else 160
@@ -419,7 +489,8 @@ def graph_to_tree(G, name):
 def _populate_tree(tree, G):
     header = {k: (v.hex() if isinstance(v, bytes) else v) for k, v in G.items() if k not in ('nodes', 'roots')}
     tree.header_json = json.dumps(header)
-    tree.roots_default = G['roots'] == jxg_nodes.default_roots(G['nodes'])
+    tree.roots_default = (not jxg_nodes.explicit_roots(G)
+                          and G['roots'] == jxg_nodes.default_roots(G['nodes']))
     tree.roots_json = json.dumps([[G['nodes'][r]['guid'], f] for r, f in G['roots']])
     made = []
     for i, nd in enumerate(G['nodes']):
@@ -433,8 +504,10 @@ def _populate_tree(tree, G):
         node.file_index = i
         node.prop_order = json.dumps([s for s, _, _ in nd['props']])
         node.link_meta = json.dumps([[l['dst_slot'], l['dst_type'], l['src_type']] for l in nd['inputs']])
-        raw = {'outputs': [list(o) for o in nd['outputs']], 'k0': nd['k0'], 'k3': nd['k3'],
+        raw = {'outputs': [list(o) for o in nd['outputs']], 'k0': nd['k0'],
                'f14': nd['f14'], 'f18': nd['f18']}
+        if nd.get('exits'):
+            raw['exits'] = [dict(e, dst=G['nodes'][e['dst']]['guid']) for e in nd['exits']]
         if nd['app']:
             raw['props'] = [[s, t, list(v) if isinstance(v, tuple) else v] for s, t, v in nd['props']]
         node.raw = json.dumps(raw)
@@ -456,6 +529,7 @@ def _populate_tree(tree, G):
             dst = node.inputs.get("in_%d" % l['dst_slot'])
             if src is not None and dst is not None:
                 tree.links.new(src, dst)
+    logic.import_edges(tree, made, G)
     tree.next_index = len(made)
     layout_tree(tree)
 
@@ -463,7 +537,11 @@ def _populate_tree(tree, G):
 def _real_source(link):
     """The JXG output a link comes from, following reroutes; None when it does not reach one."""
     sock = link.from_socket
+    visited = set()
     while sock.node.bl_idname == 'NodeReroute':
+        if sock.as_pointer() in visited:
+            return None
+        visited.add(sock.as_pointer())
         if not sock.node.inputs[0].is_linked:
             return None
         sock = sock.node.inputs[0].links[0].from_socket
@@ -484,11 +562,19 @@ def tree_to_graph(tree):
         G[k] = bytes.fromhex(v) if k == 'root_head' else (tuple(v) if k == 'unk24' else v)
     nodes = jxg_nodes_of(tree)
     index = {n.as_pointer(): i for i, n in enumerate(nodes)}
+    by_guid = {n.guid: i for i, n in enumerate(nodes)}
+    edges = logic.execution_edges(tree, index)
     out = []
     for n in nodes:
         raw = json.loads(n.raw) if n.raw else {}
+        if not (G['flags'] & jxg_format.EXEC_FLOW):
+            if any(s.is_linked for s in n.outputs if s.vtype == 'exec') and not raw.get('exits'):
+                raise ValueError(T('editors.logic.enable_first'))
         nd = dict(type=n.type_name, app=n.managed, kind=n.kind, guid=n.guid or str(uuid.uuid4()),
-                  f34=n.name_hash & 0xFFFFFFFF, k0=raw.get('k0', 0), k3=raw.get('k3', 0),
+                  f34=n.name_hash & 0xFFFFFFFF, k0=raw.get('k0', 0),
+                  exits=([e for s in n.outputs if s.vtype == 'exec' for e in edges.get(s.as_pointer(), ())]
+                         if n.get('jxg_ports', False) else
+                         [dict(e, dst=by_guid[e['dst']]) for e in raw.get('exits', ()) if e['dst'] in by_guid]),
                   f14=raw.get('f14', 0), f18=raw.get('f18', 0),
                   outputs=[tuple(o) for o in raw.get('outputs', [])])
         if n.extra_hex:
@@ -505,12 +591,13 @@ def tree_to_graph(tree):
         meta = {m[0]: m for m in (json.loads(n.link_meta) if n.link_meta else [])}
         links = []
         for s in n.inputs:
-            if not s.is_linked:
+            if s.vtype == 'exec' or not s.is_linked:
                 continue
             src = _real_source(s.links[0])
             if src is None:
                 continue
-            src_type = 'any' if src.vtype in ('joint', 'enum') else src.vtype
+            source = json.loads(src.node.raw) if src.vtype == 'any' and src.node.raw else {}
+            src_type = dict(source.get('outputs', [])).get(src.slot, src.vtype)
             dst_type = 'int' if s.vtype in ('joint', 'enum') else s.vtype
             m = meta.get(s.slot)
             if m is not None and m[2] == src_type:
@@ -521,10 +608,12 @@ def tree_to_graph(tree):
         nd['inputs'] = sorted(links, key=lambda l: (rank.get(l['dst_slot'], 1 << 20), l['dst_slot']))
         out.append(nd)
     G['nodes'] = out
-    if tree.roots_default:
+    if jxg_nodes.explicit_roots(G):
+        # An unlisted Set may be the body of an If. Never turn it into an unconditional write.
+        jxg_nodes.remap_roots(G, json.loads(tree.roots_json), by_guid)
+    elif tree.roots_default:
         G['roots'] = jxg_nodes.default_roots(out)
     else:
-        by_guid = {nd['guid']: i for i, nd in enumerate(out)}
         roots = [(by_guid[g], f) for g, f in json.loads(tree.roots_json) if g in by_guid]
         listed = {r for r, _ in roots}
         roots += [r for r in jxg_nodes.default_roots(out) if r[0] not in listed]
@@ -545,6 +634,7 @@ def layout_tree(tree):
     def depth_of(n, guard=0):
         key = n.as_pointer()
         if key not in depth:
+            depth[key] = 0  # feedback can revisit a node
             depth[key] = 0 if guard > 200 else max((depth_of(c, guard + 1) + 1 for c in consumers[key]), default=0)
         return depth[key]
 
@@ -654,11 +744,17 @@ class ExportRefused(Exception):
 
 def export_bytes(tree):
     """File bytes for `tree`; ExportRefused lists the problems when the graph is not writable."""
-    G = tree_to_graph(tree)
+    try:
+        G = tree_to_graph(tree)
+    except ValueError as exc:
+        raise ExportRefused(str(exc)) from exc
     problems = jxg_nodes.validate(G)
     if problems:
         raise ExportRefused(describe_problems(G, problems))
-    return jxg_format.write(G)
+    try:
+        return jxg_format.write(G)
+    except (ValueError, KeyError, OverflowError, struct.error) as exc:
+        raise ExportRefused(str(exc)) from exc
 
 
 def describe_problems(G, problems, limit=8):
@@ -1003,7 +1099,7 @@ class JCNS_OT_LayoutJXG(Operator):
 # Add menu
 # ---------------------------------------------------------------------------
 
-_MENU_CATEGORIES = ('get', 'set', 'time', 'math', 'vector', 'remap', 'other')
+_MENU_CATEGORIES = ('object', 'logic', 'variable', 'get', 'set', 'time', 'math', 'vector', 'remap', 'other')
 
 
 def _menu_class(cat):
@@ -1026,6 +1122,7 @@ def _draw_add_menu(self, context):
     layout = self.layout
     for m in _ADD_MENUS:
         layout.menu(m.bl_idname)
+    layout.operator("jcns.jxg_custom", icon="NODE")
 
 
 # ---------------------------------------------------------------------------
@@ -1041,6 +1138,9 @@ class _JXGPanel:
     def poll(cls, context):
         space = context.space_data
         return getattr(space, 'tree_type', None) == TREE_ID and space.edit_tree is not None
+
+
+from . import jxg_logic as logic  # noqa: E402
 
 
 class JCNS_PT_jxg_file(_JXGPanel, Panel):
@@ -1061,7 +1161,18 @@ class JCNS_PT_jxg_file(_JXGPanel, Panel):
         managed = sum(1 for n in nodes if n.managed)
         layout.label(text=T("ui.jxg.counts", len(nodes), managed) if managed
                      else T("ui.jxg.count", len(nodes)), icon='NODETREE')
-        G = tree_to_graph(tree)
+        if logic.flow(tree):
+            layout.label(text=T('editors.logic.preview'), icon='INFO')
+        try:
+            G = tree_to_graph(tree)
+        except ValueError as exc:
+            layout.label(text=str(exc), icon='ERROR')
+            return
+        if any(l['src_type'] != l['dst_type'] and 'any' not in (l['src_type'], l['dst_type'])
+               for n in G['nodes'] for l in n['inputs']):
+            layout.label(text=T('editors.logic.conversion'), icon='INFO')
+        if G['flags'] & jxg_format.EXEC_FLOW and not G['roots']:
+            layout.label(text=T('editors.logic.no_roots'), icon='ERROR')
         problems = jxg_nodes.validate(G)
         if not problems:
             layout.label(text=T("ui.jxg.valid"), icon='CHECKMARK')
@@ -1094,6 +1205,7 @@ class JCNS_PT_jxg_node(_JXGPanel, Panel):
         layout = self.layout
         node = context.space_data.edit_tree.nodes.active
         layout.label(text=jxg_nodes.short_name(node.type_name), icon='NODE')
+        logic.draw_node(layout, context.space_data.edit_tree, node)
         if node.managed:
             col = layout.column(align=True)
             col.label(text=T("ui.jxg.managed"), icon='LOCKED')
@@ -1117,6 +1229,11 @@ class JCNS_PT_jxg_node_advanced(_JXGPanel, Panel):
         col.label(text="guid %s" % node.guid)                   # ui-copy: advanced
         if node.name_hash:
             col.label(text="NodeNameHash %08X" % (node.name_hash & 0xFFFFFFFF))  # ui-copy: advanced
+        if not node.managed:
+            col.prop(node, 'name_hash', text='Name Hash')
+            col.operator('jcns.jxg_raw').path = False
+            if node.type_name not in (logic.ACCESS, logic.FIND):
+                col.operator('jcns.jxg_slot')
         if node.extra_hex:
             col.label(text="extra %s" % node.extra_hex[:48])    # ui-copy: advanced
 
@@ -1152,7 +1269,7 @@ _classes = list(SOCKET_CLASSES) + [
     JCNS_JXG_Tree, JCNS_JXG_Node,
     JCNS_OT_ImportJXG, JCNS_OT_NewJXG, JCNS_OT_ExportJXG, JCNS_OT_ShowJXG, JCNS_OT_JXGWindow, JCNS_OT_OpenJXGPath,
     JCNS_OT_AddJXGNode, JCNS_OT_SelectJXGNode, JCNS_OT_LayoutJXG,
-] + _ADD_MENUS + [JCNS_PT_jxg_file, JCNS_PT_jxg_node, JCNS_PT_jxg_node_advanced]
+] + _ADD_MENUS + logic.CLASSES + [JCNS_PT_jxg_file, JCNS_PT_jxg_node, JCNS_PT_jxg_node_advanced]
 
 
 def register():

@@ -1,94 +1,45 @@
-"""Find scalar signal families and fit a short, translated Hermite template."""
-from dataclasses import dataclass
-
+"""Identify periodic motion and generate bounded, subframe curve candidates."""
 import numpy as np
 
 from .motion import compress
 
 
-@dataclass(frozen=True)
-class Relation:
-    lag: int = 0  # samples, positive advances the reference
-    gain: float = 1.
-    bias: float = 0.
-
-
-def shifted(y, lag):
-    """Advance a closed or unwrapped periodic signal, including its closing sample."""
+def fold(y, angular, tol):
+    """Find a repeat, a repeat with winding, or a reflection about a fractional sample."""
     n = len(y) - 1
-    cycles, index = np.divmod(np.arange(n + 1) + lag, n)
-    return y[index] + cycles * (y[-1] - y[0])
-
-
-def tolerance(angular):
-    return .00020 if angular else .00006  # degrees / cm, for pattern identification
-
-
-def relation(base, target, angular, cyclic):
-    """Try equal phase first. FFT ranks phase shifts but never decides equality."""
-    eps = tolerance(angular)
-    n = len(base) - 1
-    if len(target) != n + 1 or min(np.ptp(base), np.ptp(target)) < 10 * eps:
-        return None
-
-    def check(lag):
-        x = shifted(base, lag) if lag else base
-        xc = x - x.mean()
-        gain = float(xc @ (target - target.mean()) / (xc @ xc))
-        if not 1 / 32 <= abs(gain) <= 32:
-            return None
-        for g in (1. if gain > 0 else -1., gain):
-            d = target - g * x
-            b = 0. if np.max(abs(d)) <= eps else float(d.mean())
-            if np.max(abs(d - b)) <= eps:
-                return Relation(lag, g, b)
-        return None
-
-    same = check(0)
-    if same or not cyclic:
-        return same
-
-    def spectrum(y):
-        # A turn may end at -360 degrees. Remove its ramp before correlation.
-        residual = y[:-1] - np.linspace(y[0], y[-1], n, endpoint=False)
-        return np.fft.rfft(residual - residual.mean())
-
-    score = np.fft.irfft(spectrum(base) * np.conj(spectrum(target)), n=n)
-    for lag in dict.fromkeys((int(score.argmax()), int(score.argmin()))):
-        if lag:
-            candidate = check(lag)
-            if candidate:
-                return candidate
-    return None
-
-
-def fold(y, step, angular):
-    """Return start, interval count and native wrap. Only integer frame folds."""
-    eps = tolerance(angular)
-    n = len(y) - 1
+    if n < 2:
+        return
+    rise = 360. * round((y[-1] - y[0]) / 360.) if angular else 0.
+    if abs(y[-1] - y[0] - rise) > tol:
+        return
     width = n
-    for k in range(step, n // 2 + 1, step):
-        if n % k:
-            continue
-        rise = (y[-1] - y[0]) * (k / n)
-        if np.max(abs(y[k:] - y[:-k] - rise)) <= eps:
+    for k in range(2, n // 2 + 1):
+        if n % k == 0 and np.max(abs(y[k:] - y[:-k] - rise * (k / n))) <= tol:
             width = k
             break
-
-    if abs(y[-1] - y[0]) <= eps:
-        if width % (2 * step) == 0:
-            a = y[:width]
-            # At a reflection axis i, a[i+j] == a[i-j] for every j.
-            score = np.fft.irfft(np.fft.rfft(a - a.mean()) ** 2, n=width)
-            i = int(np.argmax(score[::2 * step])) * step
-            if np.max(abs(a - np.roll(a[::-1], 2 * i + 1))) <= eps:
-                return i, width // 2, 2
-        return 0, width, 3
-
-    # Place an additive seam at a corner so it need not be keyed twice.
-    changes = np.abs(np.diff(y[::step], 2))
-    origin = (int(changes.argmax()) + 1) * step % width if len(changes) else 0
-    return origin, width, 4
+    repeats = n // width
+    rise /= repeats
+    a = (y[:-1].reshape(repeats, width) - rise * np.arange(repeats)[:, None]).mean(axis=0)
+    if not rise and width >= 4:
+        # The circular convolution peaks at twice the reflection axis. Interpolate
+        # the peak because a turn need not happen at a frame or a sample boundary.
+        score = np.fft.irfft(np.fft.rfft(a - a.mean()) ** 2, n=width)
+        k = int(score.argmax())
+        left, right = score[k-1], score[(k+1) % width]
+        denom = 2 * score[k] - left - right
+        shift = (right - left) / (2 * denom) if denom > 0 else 0.
+        origin = (k + shift) / 2
+        half = np.linspace(0., width / 2, width // 2 + 1)
+        x = np.arange(width)
+        fwd = np.interp(origin + half, x, a, period=width)
+        back = np.interp(origin - half, x, a, period=width)
+        if np.max(abs(fwd - back)) <= 2 * tol:
+            yield origin, width / 2, 2, (fwd + back) / 2
+    # Put the wrap at a corner, preserving the accumulated angle across it.
+    change = np.diff(np.r_[a[-1]-rise, a, a[0]+rise], 2)
+    origin = int(np.argmax(abs(change)))
+    rotated = np.r_[a[origin:], a[:origin+1] + rise]
+    yield origin, width, 4 if rise else 3, rotated
 
 
 def refine(knots, y, pin_ends=False):
@@ -134,57 +85,87 @@ def refine(knots, y, pin_ends=False):
     return keys, best
 
 
-def fit_segment(y, step, angular, pin_ends, position_tol):
-    """Leave long straight runs intact and split the intervening bends evenly."""
-    tol = .00075 if angular else position_tol
-    default = compress(y[:, None], step, 1., tol, offset=not angular)[0]
-    if angular or len(default) <= 3 or len(y) > 8193:
-        return default
-    diff = abs(np.diff(y[::step], 2))
-    # Consecutive low-curvature samples delimit straight intervals.
-    flat = diff < tolerance(angular)
+def corners(y, tol, limit):
+    """Split straight runs at the largest deviation from their chord."""
+    todo = [(0, len(y)-1)]
+    idx = [0, len(y)-1]
+    while todo:
+        a, b = todo.pop()
+        if b - a < 2:
+            continue
+        delta = abs(y[a:b+1] - np.linspace(y[a], y[b], b - a+1))
+        if delta.max() > tol:
+            i = a + int(delta.argmax())
+            idx.append(i)
+            if len(idx) > limit:
+                return
+            todo.extend(((a, i), (i, b)))
+    return np.array(sorted(idx))
+
+
+def bend_knots(y, step, tol):
+    """Bound long straight spans at subframe resolution, subdivide intervening bends."""
+    n = len(y) - 1
+    d = max(1, min(step // 2, n // 16))
+    flat = abs(y[2*d:] - 2*y[d:-d] + y[:-2*d]) < tol * .5
     bounds = np.flatnonzero(np.diff(np.r_[False, flat, False].astype(int))).reshape(-1, 2)
-    length = len(diff) + 1
-    lines = [(int(a), int(b + 1)) for a, b in bounds if b - a >= 3]
-    arcs = [(a, b) for a, b in zip([0] + [j for _, j in lines],
-                                   [i for i, _ in lines] + [length]) if b > a]
-    if not arcs:
-        return default
+    straight = [(int(a), int(b + 2*d - 1)) for a, b in bounds if b - a >= 3*d]
+    arcs = [(a, b) for a, b in zip([0] + [b for _, b in straight],
+                                   [a for a, _ in straight] + [n]) if b > a]
+    if not arcs or len(arcs) > 8:
+        return
     shortest = min(b - a for a, b in arcs)
-    for divisions in range(1, 9):
-        knots = {0., float(length)}
+    for div in range(1, 9):
+        knots = {0., float(n)}
         for a, b in arcs:
-            count = min(b - a, round(divisions * (b - a) / shortest))
-            if count > 32:
-                return default
-            knots.update(np.linspace(a, b, count + 1))
-        if len(knots) > min(len(default) + 2, 32):
+            count = min(b - a, round(div*(b - a)/shortest))
+            if count > 16:
+                return
+            knots.update(np.linspace(a, b, count+1))
+        if len(knots) > 18:
+            return
+        yield np.asarray(sorted(knots)) / n
+
+
+def short_fits(y, step, tol, pin_ends):
+    """Try polygonal corners first, then fit smooth runs with independent tangents."""
+    n = len(y) - 1
+    ids = corners(y, tol * .6, 24)
+    if ids is not None:
+        x = ids / n
+        slopes = np.diff(y[ids]) / np.diff(x)
+        yield list(zip(x, y[ids], np.r_[slopes[0], slopes], np.r_[slopes, slopes[-1]]))
+        # A sharp bend can occupy a single sample. A cubic there is underdetermined.
+        if len(ids) <= 3 or np.any(np.diff(ids) < 3):
+            return
+    if n < 8 or n > 8192:
+        return
+    for knots in bend_knots(y, step, tol):
+        if len(knots) * 3 > len(y) or (ids is not None and len(knots) >= len(ids)):
             break
-        keys, err = refine(np.array(sorted(knots)) / length, y, pin_ends)
-        if err <= tol:
-            return keys
-    return default
+        if np.min(np.diff(knots)) * n < 3:
+            continue
+        keys, err = refine(knots, y, pin_ends)
+        if err <= tol * .85:
+            yield keys
+            break
 
 
-@dataclass
-class Template:
-    origin: int
-    width: int
-    mode: int
-    count: int
-    keys: list
-
-    def translate(self, rel, span):
-        unit = span * self.width / self.count
-        start = span * (self.origin - rel.lag) / self.count
-        return [(start + x * unit, rel.gain * y + rel.bias,
-                 rel.gain * a / unit, rel.gain * b / unit) for x, y, a, b in self.keys]
-
-
-def template(y, step, angular, position_tol=.0077):
-    origin, width, mode = fold(y, step, angular)
-    segment = shifted(y, origin)[:width + 1].copy()
-    if mode == 3:
-        segment[-1] = segment[0]
-    keys = fit_segment(segment, step, angular, mode in (3, 4), position_tol)
-    return Template(origin, width, mode, len(y) - 1, keys)
+def candidates(y, step, span, angular, loop, tol):
+    """Map each fit back to the input clock. The caller verifies the encoded result."""
+    n = len(y) - 1
+    if loop:
+        for origin, width, mode, segment in fold(y, angular, tol):
+            start = origin * span / n
+            unit = width * span / n
+            for keys in short_fits(segment, step, tol, mode != 2):
+                yield [(start + x * unit, v, a / unit, b / unit)
+                       for x, v, a, b in keys], mode
+            if width < n:
+                keys, = compress(segment[:, None], step, unit, tol * .8, offset=False)
+                yield [(start + x, v, a, b) for x, v, a, b in keys], mode
+    for keys in short_fits(y, step, tol, True):
+        yield [(x * span, v, a / span, b / span) for x, v, a, b in keys], 0
+    # Independent, non-periodic fits handle asymmetric paths and missed seams.
+    keys, = compress(y[:, None], step, span, tol * .85, offset=False)
+    yield keys, 0

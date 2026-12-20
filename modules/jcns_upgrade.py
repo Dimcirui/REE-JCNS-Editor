@@ -20,18 +20,12 @@ v29 -> v102 differences, measured on the shipped pairs of the same file:
   ReadJointTable  new in v36; derived from the skeleton (jcns_sections).
 """
 
-import os
-import sys
-
 import jcns_flags
 import jcns_sections as X
+from hashing.mmh3.pymmh3 import hashUTF16
 from jcns_i18n import T
 from jcns_parser import read_header
 from jcns_schema import file_header
-
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'hashing'))
-from mmh3.pymmh3 import hashUTF16  # noqa: E402
 
 
 class UpgradeError(ValueError):

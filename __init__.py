@@ -17,7 +17,7 @@ from .modules_shim import T
 bl_info = {
     "name": "REE JCNS Editor",
     "author": "Dimcirui",
-    "version": (0, 23, 0),
+    "version": (0, 24, 0),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar > RE JCNS | File > Import/Export",
     "description": (
@@ -137,11 +137,7 @@ def mat_name_hash(name):
     """'0x%08X' of the murmur3 of a UTF-16 material or parameter name."""
     from .modules_shim import ensure_path
     ensure_path()
-    import os, sys
-    hashing = os.path.join(os.path.dirname(__file__), "modules", "hashing")
-    if hashing not in sys.path:
-        sys.path.insert(0, hashing)
-    from mmh3.pymmh3 import hashUTF16
+    from hashing.mmh3.pymmh3 import hashUTF16
     return "0x%08X" % (hashUTF16(name) & 0xFFFFFFFF)
 
 

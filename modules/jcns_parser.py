@@ -1,5 +1,4 @@
 import struct
-import os
 import sys
 
 from jcns_i18n import T
@@ -39,10 +38,8 @@ def write_mode(version, header=None, lossless=True):
 
 def _hash_utf16(name):
     """MurmurHash3 of a UTF-16LE bone name, as RE Engine computes it."""
-    hashing_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hashing')
-    if hashing_dir not in sys.path:
-        sys.path.insert(0, hashing_dir)
-    from mmh3.pymmh3 import hashUTF16
+    # REasy may already have imported the unrelated native top-level mmh3 module.
+    from hashing.mmh3.pymmh3 import hashUTF16
     return hashUTF16(name) & 0xFFFFFFFF
 
 
@@ -273,7 +270,10 @@ class JCNSParser:
 
     def parse(self):
         with open(self.filepath, 'rb') as f:
-            data = f.read()
+            return self.parse_bytes(f.read())
+
+    def parse_bytes(self, data):
+        """Read the same sections from a PAK entry without staging a loose file."""
         self.original_bytes = data
         self.aim_constraints    = []
         self.rot_expressions    = []

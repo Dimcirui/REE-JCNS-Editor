@@ -70,7 +70,9 @@ def compress(samples, step, span, tolerance, offset=True):
                     break
                 width *= 2
             while high - low > step:
-                mid = low + (high - low) // step // 2 * step
+                # A one-sample fallback can leave a partial frame at the end.
+                # Even with less than two frames left, advance past low.
+                mid = low + max(1, (high - low) // (2 * step)) * step
                 err, m = fit(i, mid)
                 if err <= tolerance:
                     low, best = (mid, m)

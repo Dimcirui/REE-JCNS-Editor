@@ -100,15 +100,27 @@ on Blender 5.1.2.
    controller keyed from frame 1 through 529 at 24 FPS gives a 22-second loop,
    even when the scene plays frames 1 through 528.
 3. Choose **Output** and click **Bake to JXG**. Background Blender samples the
-   evaluated bones relative to their parents four times per frame on a copy
-   that includes unsaved edits. Keep the same scene, rig and animation sources
-   selected until the graph is ready.
+   evaluated bones relative to their parents up to 32 times per frame on a
+   copy that includes unsaved edits. Large rigs and long clips use 16, 8 or
+   4 samples per frame to limit memory use. Keep the same scene, rig and
+   animation sources selected until the graph is ready.
 
 | Output | Result |
 |---|---|
 | **Create in Blender** (default) | Creates a new JXG collection and node tree bound to the armature. Click the tree name in the panel to open it. Save the `.blend` to keep it. |
 | **Export to File** | Writes a `.jntexprgraph.6` file without adding a tree. |
 | **Create and Export** | Creates the tree and writes the same graph to the chosen file. |
+
+Starting with 0.24, the bake checks for repeated and mirrored motion, including
+turns between frames. It tests shared, scaled and offset curves against the
+sampled poses and compares the sizes of the encoded graphs. An axis that
+cannot share a curve within tolerance keeps its own curve. Sampling more
+often increases bake time and memory use.
+
+New loop curves use a normalized 0–1 sawtooth even when excluding a legacy
+TrackPhase helper. To change the speed of a loop with one shared sawtooth,
+edit its period in seconds and keep the endpoints unchanged. Existing JXG
+files retain their original ranges.
 
 The original curves, constraints, drivers and Actions remain editable. The
 new tree starts with preview off. Baking again preserves earlier trees and
@@ -119,6 +131,51 @@ background process are unsupported.
 
 The prefab must reference the exported graph for the intended skeleton.
 The existing driver-pose bake for JCNS constraints is still available.
+
+## JXG logic in 0.24.0
+
+Open a JXG tree and press **N**. Use **Execution Flow & Properties** to enable
+white execution ports. Set **Kind** in the selected node panel. An explicit
+node (1) runs when scheduled or reached by an execution link. A pull node (5)
+is evaluated on demand. The active node can be added to the start or end of
+the root list and moved to an exact zero-based position. Output order is the
+order of the ports. Add repeated or numbered ports for advanced cases. A
+conditional target that is also a root still runs unconditionally. Multi-entry
+files keep their original groups. Use **Restore Legacy Execution Ports** if a
+.blend saved by an older editor has hidden execution connections.
+
+**Shift+A > Game Object > ExprPropertyAccessNode** supports multiple bindings.
+In the sidebar, choose a component then search a property, or start with a
+property name. Registered names are case-sensitive. Raw hashes start with
+`0x`. Each binding gets its own slot (0–254). Target (255) accepts a
+GameObject. An unconnected Target reads the host. A constant on a writable
+input can run at initialization, even if its branch is inactive. Use a data
+link for conditional writes. Disconnect a port and clear its constant before
+removing it or changing its type. The optional UTF-8 CSV uses columns
+`component,property,read,write`. The last two are slot type hints such as
+`bool`, `object` or `float`. Leave the file path blank for the bundled Wilds
+catalog. A listing does not guarantee support by the game at runtime.
+
+### Pause a shared weapon clock while sheathed
+
+1. On an ordinary bake with one SawToothWave feeding KeyFrameCurve nodes
+   directly, enable execution flow. Keep all original data connections.
+2. Add two property readers. Set the first to `app.Weapon`, `_Owner`,
+   GameObject, slot 0, Kind 1. Connect its output to Target on the second.
+   Read `app.HunterCharacter`, `_IsWeaponOn`, bool, slot 2, Kind 5.
+3. Add **Logic & Flow > ExeFlowCtrlIfNode**. Connect the bool to Condition
+   and the white True output to the clock's execution input. Prepend the If
+   to the roots. Keep the clock off the root list.
+4. Choose **Schedule Missing Curves Before Joint Writes**. Verify the order
+   is If, curves, joint writes. More complex graphs may require extra roots.
+5. Blender preview follows all execution branches once and ignores conditions.
+   It cannot read live game properties. Verify actual timing and branch
+   selection in the game. Export keeps the original execution semantics.
+
+**Custom Native Node** exposes catalog types without complete templates.
+Define their data slots and hex payload in Advanced. Slot names, required
+payloads and effects depend on the engine build. The editor checks structure
+and preserves existing managed nodes but cannot validate arbitrary payloads.
 
 ## Installation
 

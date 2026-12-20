@@ -422,6 +422,8 @@ STRINGS = {
     },
     "io.jxg.path_not_found": {"ZH": "找不到 %s，请手动导入", "EN": "Could not find %s; import it by hand"},
     "io.jxg.problem.order": {"ZH": "%s：游戏脚本节点必须排在其他节点之后", "EN": "%s: game script nodes must come after the others"},
+    "io.jxg.problem.exec": {"ZH": "%s：执行出口无效", "EN": "%s: invalid execution edge"},
+    "io.jxg.problem.property": {"ZH": "%s：组件属性绑定表无效", "EN": "%s: invalid property bindings"},
     "io.jxg.problem.link_src": {"ZH": "%s：连线来源不存在", "EN": "%s: a link comes from a missing node"},
     "io.jxg.problem.link_slot": {"ZH": "%s：连线来自来源节点没有的输出", "EN": "%s: a link comes from an output its source does not have"},
     "io.jxg.problem.link_type": {"ZH": "%s：连线类型和来源输出不一致", "EN": "%s: a link's type differs from its source output"},

@@ -6,8 +6,6 @@ An override of 0 means "derive it from the name"; the exporter writes the derive
 hash then.  No `bpy` import.
 """
 
-import os
-import sys
 
 # Targets that are not in the hash table (ObjectHashIndex = 0xFFFFFFFF): blend shapes,
 # material and RSZ property targets, named outputs.  Bone targets are always indexed.
@@ -45,10 +43,7 @@ def has_property_name(transform_element):
 
 def name_hash(name):
     """The uint32 hash the engine files a name under (MurmurHash3 of its UTF-16LE form)."""
-    hashing_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hashing')
-    if hashing_dir not in sys.path:
-        sys.path.insert(0, hashing_dir)
-    from mmh3.pymmh3 import hashUTF16
+    from hashing.mmh3.pymmh3 import hashUTF16
     return hashUTF16(name) & 0xFFFFFFFF
 
 

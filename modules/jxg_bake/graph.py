@@ -1,22 +1,19 @@
 """Build JXG joint writers with shared clocks, waves and keyframe curves."""
 import math
-import struct
 
 import numpy as np
 
-import jcns_complex as cm
-from jcns_schema import COMPLEX_MAPPING
 from hashing.mmh3.pymmh3 import hashUTF16
+import jxg_curve
 import jxg_format as fmt
 import jxg_nodes as nodes
-from .motion import compress
-from .patterns import Relation, relation, template
+from .patterns import candidates
 from .waves import match, plan_groups
 
 
-HEADER = struct.Struct('<HBBI')
-STRIDE = COMPLEX_MAPPING.size(102)
-MAX_KEYS = (0xffff - HEADER.size) // STRIDE
+HEADER = jxg_curve.HEADER
+STRIDE = jxg_curve.ROW.size
+MAX_KEYS = jxg_curve.MAX_KEYS
 CURVE = 'KeyFrameCurveNode'
 
 
@@ -27,9 +24,71 @@ class CapacityError(ValueError):
 def encode(keys, wrap=0):
     if len(keys) > MAX_KEYS:
         raise CapacityError(f'Native extra data limit is {MAX_KEYS} keys, got {len(keys)}')
-    header = HEADER.pack(len(keys), wrap, wrap, 0)
-    records = cm.records_from_keys(keys, [8] * len(keys))
-    return header + b''.join(COMPLEX_MAPPING.pack(r, 102) for r in records)
+    # Derive tangent lengths from the actual float32 endpoints written to disk.
+    rounded = [(float(np.float32(x)), v, a, b) for x, v, a, b in keys]
+    return jxg_curve.encode(rounded, wrap, wrap)
+
+
+def evaluate(payload, grid):
+    curve = jxg_curve.unpack(payload)
+    return np.fromiter((jxg_curve.evaluate(curve, float(x)) for x in grid), float, len(grid))
+
+
+def fit_curve(y, step, span, angular, loop, limit):
+    """Check the serialized keys, including wrapping, at every original subframe."""
+    grid = np.linspace(0., span, len(y), dtype=np.float32)
+    best = None
+    for keys, mode in candidates(y, step, span, angular, loop, limit):
+        if len(keys) > MAX_KEYS or (best and HEADER.size + STRIDE * len(keys) >= len(best[0])):
+            continue
+        payload = encode(keys, mode)
+        fitted = evaluate(payload, grid).astype(np.float32)
+        if np.max(abs(fitted - y)) <= limit:
+            best = payload, fitted
+            if len(keys) == 2:
+                break
+    if best is not None:
+        return best
+    if len(y) > MAX_KEYS:
+        raise CapacityError(f'Cannot fit motion within {MAX_KEYS} native keys')
+    # Last resort for an unusually sharp transition or quantization at a knot.
+    slopes = np.diff(y) / np.diff(grid.astype(float))
+    payload = encode(list(zip(grid, y, np.r_[slopes[0], slopes], np.r_[slopes, slopes[-1]])))
+    fitted = evaluate(payload, grid).astype(np.float32)
+    if np.max(abs(fitted - y)) > limit:
+        raise CapacityError('Motion exceeds the precision of a native keyframe curve')
+    return payload, fitted
+
+
+def affine_match(base, y, limit):
+    """Return a reuse plan only if the actual fitted source passes, including float props."""
+    if np.max(abs(base - y)) <= limit:
+        return 1., 0.
+    if np.max(abs(base + y)) <= limit:
+        return -1., 0.
+    # Reject unrelated channels before doing the full least-squares projection.
+    stride = max(1, len(y) // 32)
+    probe = base[::stride]
+    lo, hi = int(probe.argmin()), int(probe.argmax())
+    if probe[hi] - probe[lo] > limit:
+        sample = y[::stride]
+        ratio = (sample[hi] - sample[lo]) / (probe[hi] - probe[lo])
+        if np.max(abs(sample - sample[lo] - (probe - probe[lo]) * ratio)) > 3 * limit:
+            return
+    x = base.astype(float)
+    dx = x - x.mean()
+    power = dx @ dx
+    if not power:
+        return
+    gain = float((dx @ (y - y.mean())) / power)
+    if not 1 / 32 <= abs(gain) <= 32:
+        return
+    bias = float(y.mean() - gain * x.mean())
+    for g, b in ((1., bias), (gain, 0.), (gain, bias)):
+        low, high = np.float32(b), np.float32(b + g)
+        predicted = base + low if g == 1. else base * (high - low) + low
+        if np.max(abs(predicted - y)) <= limit:
+            return g, b
 
 
 def joint(name):
@@ -52,8 +111,13 @@ class Builder:
             return self.cache[key]
         domain = 'motion' if kind.startswith('Joint') or kind == CURVE else 'userdata'
         node = nodes.new_node(f'via.{domain}.exprgraph.{kind}')
-        node['props'] = [(s, 'int' if kind.startswith('Joint') and s < 10 else 'float', v)
-                         for s, v in props]
+
+        def prop_type(slot):
+            if kind == 'FloatMapNode' and slot == 5:
+                return 'bool'
+            return 'int' if kind.startswith('Joint') and slot < 10 else 'float'
+
+        node['props'] = [(s, prop_type(s), v) for s, v in props]
         if extra is not None:
             node['extra'] = extra
         i = nodes.add_node(self.graph, node)
@@ -99,19 +163,30 @@ class Builder:
             return self.bias(self.scale(absolute, -1 if gain < 0 else 1), base)
         return self.add(kind, [(1, period), (2, args[0]), (3, args[1])])
 
-    def curve(self, values, keys, rotation):
-        for angular, original, source in self.curves:
+    def curve(self, y, rotation, limit, step, cache):
+        for angular, fitted, source in self.curves:
             if angular != rotation:
                 continue
-            for sign in (1, -1):
-                if np.max(abs(values - sign * original)) <= (1e-5 if rotation else 3e-5):
-                    return self.scale(source, sign)
-        if self.angle_clock is not None:
-            # Use the spin's raw 0..2pi phase, before any direction/offset nodes.
-            keys = cm.scaled(keys, math.tau / self.span, 1.)
-        result = self.add(CURVE, links=[(0, self.phase())], extra=encode(keys))
-        self.curves.append((rotation, values, result))
-        return result
+            rel = affine_match(fitted, y, limit)
+            if rel is None:
+                continue
+            gain, bias = rel
+            if not bias:
+                return self.scale(source, gain)
+            if gain == 1.:
+                return self.bias(source, bias)
+            # Unclamped FloatMap evaluates bias + gain * input in one node.
+            return self.add('FloatMapNode', [(1, 0.), (2, 1.), (3, bias),
+                                             (4, bias + gain), (5, False)], [(0, source)])
+
+        span = math.tau if self.angle_clock else self.span
+        key = id(y), span, rotation, limit
+        if key not in cache:
+            cache[key] = fit_curve(y, step, span, rotation, self.mode == 'loop', limit)
+        payload, fitted = cache[key]
+        source = self.add(CURVE, links=[(0, self.phase())], extra=payload)
+        self.curves.append((rotation, fitted, source))
+        return source
 
     def write(self, name, rotation, relative, radians, inputs):
         props = [(0, joint(name)), (1, 6), (2, 2 if relative else 0)]
@@ -130,89 +205,6 @@ class Builder:
         self.add('JointSetRotationNode' if rotation else 'JointSetPositionNode', props, links)
 
 
-def affine(model, index, reference, gain, bias):
-    """One scalar output per node. A FloatMap with clamp off implements a*x+b."""
-    if gain == 1.:
-        kind, props = 'FloatAddNode', [(1, 'float', bias)]
-    elif bias == 0.:
-        kind, props = 'FloatMulNode', [(1, 'float', gain)]
-    else:
-        kind = 'FloatMapNode'
-        props = [(1, 'float', 0.), (2, 'float', 1.), (3, 'float', bias),
-                 (4, 'float', bias + gain), (5, 'bool', False)]
-    node = nodes.new_node('via.userdata.exprgraph.' + kind)
-    node['props'] = props
-    model['nodes'][index] = node
-    nodes.connect(model, reference, 0, index, 0)
-
-
-def evaluate(payload, grid):
-    count, wrap, _, _ = HEADER.unpack_from(payload)
-    records = [COMPLEX_MAPPING.read(payload, HEADER.size + i * STRIDE, 102) for i in range(count)]
-    keys = cm.keys_from_records(records)
-    return np.array([cm.evaluate(keys, float(x), wrap, wrap) for x in grid])
-
-
-def compact(builder, step, three_axes):
-    """Reuse a fitted signal by scaling it, or translate a shorter periodic template."""
-    model = builder.graph
-    span = math.tau if builder.angle_clock else builder.span
-    families, emitted = [], []
-    # Larger motions first so a follower rarely amplifies the fitting error.
-    for angular, y, (index, _) in sorted(builder.curves, key=lambda c: -round(float(np.ptp(c[1])), 3)):
-        limit = .0011 if angular else (.009 / math.sqrt(3) if three_axes else .009)
-        for rot, base, reference, fitted in emitted:
-            if rot != angular:
-                continue
-            rel = relation(base, y, angular, False)
-            if rel is None:
-                continue
-            gain, bias = rel.gain, rel.bias
-            if gain != 1. and bias != 0.:
-                gain = float(np.float32(bias + gain)) - float(np.float32(bias))
-            prediction = np.float32(gain) * fitted + np.float32(bias)
-            if np.max(abs(y - prediction)) <= limit:
-                affine(model, index, reference, rel.gain, bias)
-                break
-        else:
-            node = model['nodes'][index]
-            grid = np.linspace(0., span, len(y), dtype=np.float32)
-            fitted = None
-            if builder.mode == 'loop' and np.ptp(y) > .0001:
-                for rot, base, pattern in families:
-                    if rot == angular and (rel := relation(base, y, angular, True)):
-                        break
-                else:
-                    rel = Relation()
-                    pattern = template(y, step, angular, .0049 if three_axes else .0077)
-                    families.append((angular, y, pattern))
-                keys = pattern.translate(rel, span)
-                if len(keys) < HEADER.unpack_from(node['extra'])[0]:
-                    payload = encode(keys, pattern.mode)
-                    prediction = evaluate(payload, grid)
-                    if np.max(abs(prediction - y)) <= limit:
-                        node['extra'] = payload
-                        fitted = prediction
-            if fitted is None:
-                fitted = evaluate(node['extra'], grid)
-            emitted.append((angular, y, index, fitted))
-
-    if any(link['src'] > i for i, n in enumerate(model['nodes']) for link in n['inputs']):
-        # A larger reference may have appeared later in the original graph.
-        # Put producers first and keep the order of joint writes unchanged.
-        ordered = {}
-
-        def visit(i):
-            if i not in ordered:
-                for link in model['nodes'][i]['inputs']:
-                    visit(link['src'])
-                ordered[i] = len(ordered)
-
-        for i in range(len(model['nodes'])):
-            visit(i)
-        nodes._remap(model, list(ordered))
-
-
 def compile_graph(channels, mode, seconds, step, span):
     # Each channel is a bone's local XYZ position (cm) or unwrapped rotation (degrees).
     direct, fitted = [], []
@@ -226,11 +218,7 @@ def compile_graph(channels, mode, seconds, step, span):
         else:
             fitted.append((name, rot, relative, axes))
 
-    def curves(groups):
-        for name, rot, relative, axes in groups:
-            block = np.column_stack(list(axes.values()))
-            keys = compress(block, step, span, .001 if rot else .009, offset=not rot)
-            yield name, rot, relative, axes, keys
+    cache = {}
 
     def emit(waves, blocks, spin=False, phase=False):
         builder = Builder(mode, seconds, span)
@@ -241,30 +229,36 @@ def compile_graph(channels, mode, seconds, step, span):
             builder.write(name, rot, relative, True, links)
         if mode == 'loop':
             builder.angle_clock = builder.cache.get(('CyclicalAngleNode', ((1, seconds),), ()))
-        for name, rot, relative, axes, keys in blocks:
-            links = {a: builder.curve(y, ks, rot) for (a, y), ks in zip(axes.items(), keys)}
+        # Fit larger excursions first so a follower usually attenuates the error.
+        # The translation budget is Euclidean. Euler errors add in the worst case.
+        sources = [{} for _ in blocks]
+        signals = [(i, axis, y) for i, (_, _, _, axes) in enumerate(blocks)
+                   for axis, y in axes.items()]
+        for i, axis, y in sorted(signals, key=lambda s: -np.ptp(s[2])):
+            _, rot, _, axes = blocks[i]
+            limit = .015 / len(axes) if rot else .009 / math.sqrt(len(axes))
+            sources[i][axis] = builder.curve(y, rot, limit, step, cache)
+        for (name, rot, relative, _), links in zip(blocks, sources):
             builder.write(name, rot, relative, False, links)
-        return builder
+        if len(builder.graph['nodes']) > 8192:
+            raise CapacityError('JXG supports at most 8192 native nodes')
+        return fmt.write(builder.graph)
 
-    def cost(builder):
-        entries = builder.graph['nodes']
-        clocks = sum(n['type'].endswith(('WaveNode', 'AngleNode')) for n in entries)
-        return len(entries), clocks, sum(len(n.get('extra', b'')) for n in entries)
-
-    blocks = list(curves(fitted))
-    best = emit(direct, blocks)
+    # Compare complete binaries: nodes, socket values, links, curves and padding.
+    plans = [(direct, fitted)]
     if len(direct) > 1:
-        for spin, phase in ((True, False), (False, True), (True, True)):
-            best = min(best, emit(direct, blocks, spin, phase), key=cost)
+        plans.extend((direct, fitted, spin, phase)
+                     for spin, phase in ((True, False), (False, True), (True, True)))
     if direct and fitted:
-        # Sharing an existing curve clock can be cheaper than adding a wave.
+        plans.append(([], channels))
+    best = None
+    for i, plan in enumerate(plans):
         try:
-            best = min(best, emit([], curves(channels)), key=cost)
+            blob = emit(*plan)
         except CapacityError:
-            pass
-    if len(best.graph['nodes']) > 8192:
-        raise CapacityError('JXG supports at most 8192 native nodes')
-    if best.curves:
-        # For three-axis translation, divide the position error budget among XYZ.
-        compact(best, step, any(not r and len(a) == 3 for _, r, _, a in channels))
-    return fmt.write(best.graph)
+            if best is None and i == len(plans) - 1:
+                raise
+            continue
+        if best is None or len(blob) < len(best):
+            best = blob
+    return best

@@ -126,8 +126,11 @@ def run(tree, depsgraph=None, scene=None, advance=False):
         notes[tree.name] = ((), 0, "ui.jxg.preview_no_armature")
         return None
     from .jxg_editor import tree_to_graph
-    G = tree_to_graph(tree)
-    if jxg_nodes.validate(G):
+    try:
+        G = tree_to_graph(tree)
+    except ValueError:
+        G = None
+    if G is None or jxg_nodes.validate(G):
         notes[tree.name] = ((), 0, "ui.jxg.preview_invalid")
         return None
     depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
@@ -137,7 +140,7 @@ def run(tree, depsgraph=None, scene=None, advance=False):
     skel = skeleton_of(ev, names)
     t = scene_time(scene)
     phases, dt = _step(tree, t, advance)
-    res = jxg_eval.evaluate(G, skel, t, phases, dt)
+    res = jxg_eval.evaluate(jxg_eval.preview_graph(G), skel, t, phases, dt)
     restore = json.loads(tree.get(_RESTORE, "{}"))
     added = False
     for h, (pos, q) in res.writes.items():
