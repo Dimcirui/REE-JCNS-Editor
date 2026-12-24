@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / 'modules'))
 from jcns_i18n import T
 from jxg_bake.graph import compile_graph
 from jxg_bake.inputs import constraints_of, motion_inputs
-from jxg_bake.motion import classify
+from jxg_bake.motion import POSITION_EPS, ROTATION_EPS, classify, closing_errors
 
 
 def sampling_step(intervals, bones):
@@ -128,7 +128,18 @@ def bake(folder, rig_name, start, end, fps, skip, scene_name='', layer_name=''):
     tracks = sample(scene, arm, rest, start, end - start, step)
     loop = classify(tracks, step)
     if not loop:
-        raise ValueError(T('bake.open_clip'))
+        names = list(rest)
+        position, rotation = closing_errors(tracks)
+        lines = [T('bake.open_clip')]
+        i, j = position.argmax(), rotation.argmax()
+        if position[i] > POSITION_EPS:
+            lines.append(T('bake.position_error', names[i], position[i]))
+        if rotation[j] > ROTATION_EPS:
+            # Unit quaternion chord length is 2 sin(angle / 4).
+            degrees = np.degrees(4 * np.arcsin(rotation[j] / 2))
+            lines.append(T('bake.rotation_error', names[j], degrees))
+        lines.append(T('bake.closing_hint'))
+        raise ValueError('\n'.join(lines))
     mode, period, kept = loop
     cycle = tracks[:kept * step + 1]
     if mode == 'pingpong':

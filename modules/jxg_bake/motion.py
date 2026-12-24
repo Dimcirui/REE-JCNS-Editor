@@ -2,24 +2,45 @@
 import numpy as np
 
 
-def classify(poses, step, eps=2e-06):
+# Allow for Blender constraint evaluation noise, including Follow Path.
+POSITION_EPS = 1e-5  # metres per component
+ROTATION_EPS = 1e-5  # quaternion chord distance (~0.00115 degrees)
+
+
+def _rotation_distance(a, b):
+    q, r = a[..., 3:], b[..., 3:]
+    return np.minimum(np.linalg.norm(q - r, axis=-1), np.linalg.norm(q + r, axis=-1))
+
+
+def closing_errors(poses):
+    """Per-bone maximum translation component and sign-independent quaternion distance."""
+    a, b = poses[0], poses[-1]
+    return np.max(abs(a[:, :3] - b[:, :3]), axis=1), _rotation_distance(a, b)
+
+
+def classify(poses, step):
     """poses shape (time,bones,7), quaternion signs ignored. Whole-frame periods."""
     count = (len(poses) - 1) // step
 
-    def same(a, b):
-        if np.max(abs(a[..., :3] - b[..., :3])) > eps:
-            return False
-        q = a[..., 3:]
-        r = b[..., 3:]
-        return np.max(np.minimum(np.linalg.norm(q - r, axis=-1), np.linalg.norm(q + r, axis=-1))) <= eps
-    if not same(poses[0], poses[-1]):
+    position, rotation = closing_errors(poses)
+    if position.max() > POSITION_EPS or rotation.max() > ROTATION_EPS:
         return None
+
+    def same(a, b):
+        if np.max(abs(a[..., :3] - b[..., :3])) > POSITION_EPS:
+            return False
+        return _rotation_distance(a, b).max() <= ROTATION_EPS
+
     for period in range(1, count + 1):
         if count % period:
             continue
         k = period * step
-        if period < count and not same(poses[:-k], poses[k:]):
-            continue
+        if period < count:
+            # Compare each repeat to the first so small adjacent errors cannot
+            # accumulate. The final closing sample was checked above.
+            repeats = poses[k:-1].reshape(count // period - 1, k, *poses.shape[1:])
+            if not same(poses[:k], repeats):
+                continue
         if period % 2 == 0 and same(poses[:k + 1], poses[k::-1]):
             return ('pingpong', period, period // 2)
         return ('loop', period, period)

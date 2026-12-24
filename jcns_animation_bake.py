@@ -304,7 +304,8 @@ def _message(layout, context, message):
     width = max(18, int(context.region.width / (8 * context.preferences.system.ui_scale)) - 5)
     if not message.isascii():
         width = max(12, width * 2 // 3)
-    for i, line in enumerate(textwrap.wrap(message, width=width)):
+    lines = (line for part in message.splitlines() for line in textwrap.wrap(part, width=width))
+    for i, line in enumerate(lines):
         layout.label(text=line, icon='ERROR' if not i else 'BLANK1')
 
 

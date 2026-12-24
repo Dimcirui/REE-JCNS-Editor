@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "ree_jcns_editor"
-version = "0.24.0"
+version = "0.24.1"
 name = "REE JCNS Editor"
 tagline = "Edit RE Engine joint constraints and bake motion to JXG"
 maintainer = "Dimcirui"

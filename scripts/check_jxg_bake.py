@@ -14,7 +14,7 @@ import jxg_eval
 import jxg_format
 import jxg_nodes
 from jxg_bake.graph import compile_graph, fit_curve, evaluate
-from jxg_bake.motion import classify
+from jxg_bake.motion import classify, closing_errors
 
 
 class BakeTests(unittest.TestCase):
@@ -97,6 +97,64 @@ class BakeTests(unittest.TestCase):
             y[1], y[-2] = 1., -.5
             payload, _ = fit_curve(y, step, 1., False, True, .009)
             self.assertLessEqual(np.max(abs(evaluate(payload, np.linspace(0, 1, len(y))) - y)), .009)
+
+    def test_follow_path_closure(self):
+        raw = np.zeros((241, 1, 7))
+        raw[:, 0, 3] = 1.
+        raw[:, 0, 1] = np.sin(np.linspace(0., 2*np.pi, 241))
+        # Palico Chainsword, Tooth_22. Opposite signs represent the same rotation.
+        raw[-1, 0, 2] = 1.7881393432617188e-7
+        half = 3.2610060125653682e-6
+        raw[-1, 0, 3:5] = -np.cos(half), -np.sin(half)
+        self.assertEqual(classify(raw, 1), ('loop', 240, 240))
+        raw[-1, 0, 2] = 1e-5
+        raw[-1, 0, 3:5] = -np.cos(9e-6), -np.sin(9e-6)
+        self.assertEqual(classify(raw, 1), ('loop', 240, 240))
+        raw[-1, 0, 2] = 1.1e-5
+        self.assertIsNone(classify(raw, 1))
+
+    def test_period_compares_subframes_to_first_cycle(self):
+        # Three 3-frame cycles sampled twice per frame. Only a subframe differs.
+        raw = np.zeros((19, 2, 7))
+        raw[:, :, 3] = 1.
+        raw[:, 0, 0] = [0, 1, 2, 3, 2, 1] * 3 + [0]
+        for rotation in (False, True):
+            for errors, period in [([0, 6e-6, 12e-6], 9),  # small steps accumulate
+                                   ([0, 8e-6, -8e-6], 3)]:  # both match the first
+                with self.subTest(rotation=rotation, errors=errors):
+                    poses = raw.copy()
+                    if rotation:
+                        poses[1::6, 1, 3] = np.cos(errors)
+                        poses[1::6, 1, 4] = np.sin(errors)
+                    else:
+                        poses[1::6, 1, 2] = errors
+                    self.assertEqual(classify(poses, 2), ('loop', period, period))
+
+    def test_period_and_reflection_tolerance(self):
+        raw = np.zeros((7, 1, 7))
+        raw[:, 0, 3] = 1.
+        for motion, expected in [([0, 1, 2, 0, 1, 2, 0], ('loop', 3, 3)),
+                                 ([0, 1, 2, 3, 2, 1, 0], ('pingpong', 6, 3))]:
+            raw[:, 0, 0] = motion
+            raw[1, 0, 2] = 9e-6
+            raw[1, 0, 3:5] = -np.cos(9e-6), -np.sin(9e-6)
+            self.assertEqual(classify(raw, 1), expected)
+            raw[1, 0, 2] = 1.1e-5
+            self.assertEqual(classify(raw, 1), ('loop', 6, 6))
+            raw[1, 0, 2] = 0
+            raw[1, 0, 3:5] = np.cos(1.1e-5), np.sin(1.1e-5)
+            self.assertEqual(classify(raw, 1), ('loop', 6, 6))
+
+    def test_open_rotation_and_worst_bones(self):
+        raw = np.zeros((5, 2, 7))
+        raw[:, :, 3] = 1.
+        raw[-1, 1, 3:5] = np.cos(1.1e-5), np.sin(1.1e-5)
+        self.assertIsNone(classify(raw, 1))
+        raw[-1, 0, 1] = -.01
+        position, rotation = closing_errors(raw)
+        self.assertEqual((position.argmax(), rotation.argmax()), (0, 1))
+        self.assertAlmostEqual(position.max(), .01)
+        self.assertAlmostEqual(rotation.max(), 1.1e-5, places=12)
 
     def test_open_motion_rejected(self):
         raw = np.zeros((49, 2, 7))
